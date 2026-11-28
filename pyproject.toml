@@ -18,10 +18,17 @@ test = ["pytest"]
 [project.scripts]
 simtouch = "simtouch.cli:main"
 
+[tool.setuptools.package-data]
+# a link to isolation/72-simtouch.rules, so installs without a checkout have the rule too
+simtouch = ["*.rules"]
+
 [project.urls]
 Source = "https://github.com/faetalize/simulated-touch"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-markers = ["uinput: creates real input devices, runs only with SIMTOUCH_UINPUT_TESTS=1"]
+markers = [
+    "uinput: creates real input devices, runs only with SIMTOUCH_UINPUT_TESTS=1",
+    "isolation: needs the isolation udev rule installed",
+]

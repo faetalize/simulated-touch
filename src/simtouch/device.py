@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import fcntl
 import itertools
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from evdev import ecodes as e
+
+from . import isolation
 
 IDENTITIES = ("visible", "isolated")
 
@@ -26,6 +30,10 @@ VERSION = 0x0001
 
 # uinput's limit, including the terminating nul
 MAX_NAME_BYTES = 80
+
+SYSFS_INPUT = "/sys/devices/virtual/input"
+# UI_GET_SYSNAME(64) from linux/uinput.h
+_UI_GET_SYSNAME_64 = 0x8040552C
 
 _serial = itertools.count()
 
@@ -81,6 +89,7 @@ class Recorder:
 @dataclass(frozen=True)
 class DeviceSpec:
     name: str
+    identity: str
     phys: str
     capabilities: Mapping[int, list]
     input_props: tuple[int, ...]
@@ -108,14 +117,28 @@ def make_spec(
     if phys is None:
         # unique across processes. no dots and no "/input", where libinput cuts a group short
         phys = f"simtouch/{identity}/{os.getpid()}-{next(_serial)}"
-    return DeviceSpec(name, phys, capabilities, (e.INPUT_PROP_DIRECT,))
+    return DeviceSpec(name, identity, phys, capabilities, (e.INPUT_PROP_DIRECT,))
+
+
+def sysfs_directory(fd: int) -> Path:
+    """the /sys directory of the very device behind a uinput file descriptor."""
+    name = fcntl.ioctl(fd, _UI_GET_SYSNAME_64, bytes(64)).split(b"\0", 1)[0].decode()
+    return Path(SYSFS_INPUT, name)
 
 
 def open_uinput(spec: DeviceSpec):
-    """create the real device. needs write access to /dev/uinput."""
+    """create the real device. needs write access to /dev/uinput.
+
+    an isolated device is refused without the udev rule, and is only returned
+    once udev has put it on the isolated seat.
+    """
     from evdev import UInput
 
-    return UInput(
+    isolated = spec.identity == "isolated"
+    if isolated:
+        isolation.require_rule()
+
+    device = UInput(
         dict(spec.capabilities),
         name=spec.name,
         phys=spec.phys,
@@ -125,6 +148,13 @@ def open_uinput(spec: DeviceSpec):
         version=VERSION,
         input_props=list(spec.input_props),
     )
+    if isolated:
+        try:
+            isolation.verify(sysfs_directory(device.fd))
+        except BaseException:
+            device.close()
+            raise
+    return device
 
 
 Opener = Callable[[DeviceSpec], Writer]
@@ -153,7 +183,11 @@ class Device:
     @property
     def devnode(self) -> str | None:
         """the /dev/input/event* path, if this is a real device."""
-        return getattr(getattr(self.writer, "device", None), "path", None)
+        fd = getattr(self.writer, "fd", -1)
+        if self._closed or fd < 0:
+            return None
+        node = next(sysfs_directory(fd).glob("event*"), None)
+        return None if node is None else f"/dev/input/{node.name}"
 
     def _check_open(self) -> None:
         if self._closed:

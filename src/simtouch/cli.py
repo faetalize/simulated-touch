@@ -12,6 +12,7 @@ from contextlib import ExitStack
 
 from evdev import UInputError
 
+from . import isolation
 from .gestures import GESTURES
 from .pen import Pen
 from .timing import Timeline
@@ -32,7 +33,9 @@ def _delay(text: str) -> float:
 
 def build_parser() -> argparse.ArgumentParser:
     shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument("--isolated", action="store_true", help="give the devices the isolated identity")
+    shared.add_argument(
+        "--isolated", action="store_true", help="keep the devices off the desktop, see simtouch isolation"
+    )
 
     parser = argparse.ArgumentParser(prog="simtouch", description="Inject touch and pen input.")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
@@ -46,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "--paired", action="store_true", help="let libinput reject touches while the pen is in range"
             )
     commands.add_parser("pad", parents=[shared], help="open a window that drives touch with the mouse")
+    commands.add_parser("isolation", help="print the one-time setup for isolated devices")
     return parser
 
 
@@ -73,6 +77,9 @@ def notify(action: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "isolation":
+        print(isolation.setup_instructions(), end="")
+        return 0
     identity = "isolated" if args.isolated else "visible"
 
     try:
@@ -85,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
     except (PermissionError, UInputError) as error:
         print(f"simtouch: cannot create the virtual device: {error}", file=sys.stderr)
         print("simtouch: /dev/uinput must be writable, see the permissions section of the README", file=sys.stderr)
+        return 1
+    except isolation.IsolationError as error:
+        print(f"simtouch: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
