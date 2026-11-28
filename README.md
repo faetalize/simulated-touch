@@ -2,7 +2,7 @@
 
 A virtual touchscreen and pen for Linux, to drive gestures, pen strokes and palm rejection from a script or the command line.
 
-The devices are real input devices: **their touches and strokes land on whatever is on your screen.** They cover a whole output, so put the target window under them, ideally full screen.
+The devices are real input devices: **unless [isolated](#isolated-or-visible), their touches and strokes land on whatever is on your screen.** They cover a whole output, so put the target window under them, ideally full screen.
 
 ## Install
 
@@ -109,9 +109,22 @@ Pick one:
 
 After adding a rule, reboot, or log in again after `sudo udevadm control --reload && sudo udevadm trigger`. Any program with this access can type and click as you.
 
-## Isolation: coming
+## Isolated or visible
 
-Every device is named `simtouch … (visible)`, or `(isolated)` with `--isolated` or `identity="isolated"`, and its phys starts with `simtouch/visible/` or `simtouch/isolated/`. A udev rule will use this to keep isolated devices off your desktop. **Until then, isolated devices drive your desktop too.**
+- **Visible (default):** the devices drive your desktop.
+- **Isolated:** with `--isolated` or `identity="isolated"`, your desktop never sees them. They sit on their own udev seat, `seat-simtouch`, for a test compositor. simtouch creates them only if its udev rule is installed, and checks each one's seat before it can send anything.
+
+For the one-time setup, run `simtouch isolation` and then the commands it prints.
+
+Compositors read `seat0` or your login seat. To point a wlroots compositor at the isolated one, preload the seat shim, here with a headless sway:
+
+```bash
+shim=$(nix-build --no-out-link -A seatshim)/lib/simtouch-seatshim.so  # in a checkout
+LD_PRELOAD="$shim" SIMTOUCH_SEAT=seat-simtouch \
+  WLR_BACKENDS=headless,libinput LIBSEAT_BACKEND=noop sway
+```
+
+Without Nix, build it with `cc -shared -fPIC -o simtouch-seatshim.so isolation/seatshim.c -ldl`. `default.nix` and the flake provide `simtouch` and `seatshim`.
 
 ## Development
 
@@ -120,7 +133,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-`SIMTOUCH_UINPUT_TESTS=1 pytest -m uinput` also creates real devices and checks them with `libinput`. Those tests control any running desktop, so run them only on a disposable machine without one.
+`SIMTOUCH_UINPUT_TESTS=1 pytest -m "uinput and not isolation"` also creates real devices and checks them with `libinput`, and `-m isolation` does so once the isolation rule is installed. Those tests control any running desktop, so run them only on a disposable machine without one.
 
 ## License
 
