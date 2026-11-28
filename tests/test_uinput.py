@@ -1,39 +1,26 @@
 """real devices, checked through libinput.
 
 these create input devices that drive any running desktop, so they only run with
-SIMTOUCH_UINPUT_TESTS=1, on a machine without one.
+SIMTOUCH_UINPUT_TESTS=1, on a machine without one. they expect the isolation
+rule to be absent; test_uinput_isolated.py covers it installed.
 """
 
 import re
-import signal
 import subprocess
-import threading
 import time
+from pathlib import Path
 
 import pytest
 from conftest import UINPUT_ENABLED
+from libinput_tools import DebugEvents, KernelInputEvents, pause, settle
 
-from simtouch import Pen, Timeline, TouchScreen, cli, path
+from simtouch import IsolationError, Pen, Timeline, TouchScreen, cli, isolation, path
 from simtouch.gestures import GESTURES
 
 pytestmark = [
     pytest.mark.uinput,
     pytest.mark.skipif(not UINPUT_ENABLED, reason="set SIMTOUCH_UINPUT_TESTS=1 to create real devices"),
 ]
-
-EVENT_LINE = re.compile(r"(event\d+)\s+([A-Z][A-Z_]+)\s(.*)")
-
-
-def settle():
-    """wait for udev to describe new devices to libinput."""
-    subprocess.run(["udevadm", "settle"], check=True)
-    time.sleep(0.3)
-
-
-def pause():
-    """leave room between steps, past libinput's 90 ms arbitration timeout."""
-    time.sleep(0.2)
-
 
 def list_devices():
     output = subprocess.run(["libinput", "list-devices"], check=True, capture_output=True, text=True).stdout
@@ -46,58 +33,6 @@ def list_devices():
         if "Kernel" in fields:
             devices[fields["Kernel"]] = fields
     return devices
-
-
-class DebugEvents:
-    """libinput debug-events on the given devices, which share one seat as in a compositor."""
-
-    def __init__(self, *nodes):
-        self.nodes = nodes
-        self.lines = []
-
-    def __enter__(self):
-        command = ["stdbuf", "-oL", "libinput", "debug-events"]
-        for node in self.nodes:
-            command += ["--device", node]
-        self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.reader = threading.Thread(target=lambda: self.lines.extend(self.process.stdout), daemon=True)
-        self.reader.start()
-        deadline = time.monotonic() + 10
-        while len(self.events("DEVICE_ADDED")) < len(self.nodes):
-            if time.monotonic() > deadline or self.process.poll() is not None:
-                self.process.kill()
-                pytest.fail("libinput did not add every device:\n" + self.output)
-            time.sleep(0.05)
-        return self
-
-    def __exit__(self, *exc_info):
-        time.sleep(0.5)
-        self.process.send_signal(signal.SIGINT)
-        try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-        self.reader.join(timeout=5)
-        # shown by pytest when a test fails
-        print(self.output)
-
-    @property
-    def output(self):
-        return "".join(self.lines)
-
-    def events(self, prefix="", node=None):
-        """(event name, rest of the line), optionally for one device."""
-        sysname = None if node is None else node.rsplit("/", 1)[-1]
-        return [
-            (match[2], match[3])
-            for line in list(self.lines)
-            if (match := EVENT_LINE.search(line))
-            and match[2].startswith(prefix)
-            and sysname in (None, match[1])
-        ]
-
-    def names(self, prefix="", node=None):
-        return [name for name, _ in self.events(prefix, node)]
 
 
 def tablet_summary(events):
@@ -133,7 +68,7 @@ def test_libinput_classifies_the_devices():
 
 
 def test_paired_pen_shares_the_screens_group():
-    with TouchScreen(identity="isolated") as screen, Pen(paired_with=screen) as pen:
+    with TouchScreen() as screen, Pen(paired_with=screen) as pen:
         settle()
         devices = list_devices()
         assert devices[pen.devnode]["Group"] == devices[screen.devnode]["Group"]
@@ -293,3 +228,35 @@ def test_paired_pen_makes_libinput_reject_touches():
 @pytest.mark.parametrize("name", GESTURES)
 def test_command_line_gestures_on_real_devices(name):
     assert cli.main([name, "--delay", "0"]) == 0
+
+
+def test_isolated_devices_are_refused_without_the_rule(capsys):
+    assert not isolation.rule_installed(), "these tests need the rule to be absent"
+    settle()
+    with KernelInputEvents() as kernel:
+        for make in (TouchScreen, Pen):
+            with pytest.raises(IsolationError, match="simtouch isolation"):
+                make(identity="isolated")
+        assert cli.main(["palm-rest", "--isolated", "--delay", "0"]) == 1
+        time.sleep(0.5)
+        refused = kernel.seen()
+        # shows the monitor would have caught a device
+        with TouchScreen():
+            settle()
+        created = kernel.seen()
+
+    assert refused == []
+    assert created
+    assert "simtouch isolation" in capsys.readouterr().err
+
+
+def test_a_device_udev_leaves_on_seat0_is_closed(monkeypatch):
+    assert not isolation.rule_installed(), "these tests need the rule to be absent"
+    # get past the first check, as with a rule that udevd has not loaded
+    monkeypatch.setattr(isolation, "rule_installed", lambda: True)
+
+    with pytest.raises(IsolationError, match="on seat0"):
+        TouchScreen(identity="isolated")
+
+    settle()
+    assert "simtouch" not in Path("/proc/bus/input/devices").read_text()
