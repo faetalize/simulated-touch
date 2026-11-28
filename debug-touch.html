@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Touch Debug</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --panel: rgba(22, 27, 34, 0.92);
+      --border: rgba(240, 246, 252, 0.12);
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent-a: #58a6ff;
+      --accent-b: #f78166;
+      --accent-c: #3fb950;
+      --accent-d: #d2a8ff;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.45 "SF Pro Display", "SF Pro Text", "Segoe UI Variable", "Noto Sans", sans-serif;
+      overflow: hidden;
+      touch-action: none;
+    }
+
+    body {
+      position: relative;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      touch-action: none;
+      cursor: crosshair;
+    }
+
+    .hud {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      z-index: 1;
+      width: min(360px, calc(100vw - 32px));
+      padding: 14px 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      backdrop-filter: blur(10px);
+    }
+
+    .title {
+      margin: 0 0 10px;
+      font-size: 16px;
+      font-weight: 600;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 6px 14px;
+      margin-bottom: 10px;
+    }
+
+    .label {
+      color: var(--muted);
+    }
+
+    .value {
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }
+
+    .hint {
+      margin: 0;
+      color: var(--muted);
+    }
+
+    .legend {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 1;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      max-width: min(420px, calc(100vw - 32px));
+      padding: 10px 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      backdrop-filter: blur(10px);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 999px;
+    }
+  </style>
+</head>
+<body>
+  <section class="hud" aria-live="polite">
+    <h1 class="title">Touch Debug</h1>
+    <div class="grid">
+      <div class="label">Active pointers</div>
+      <div class="value" id="active-count">0</div>
+      <div class="label">Primary pointer type</div>
+      <div class="value" id="pointer-type">none</div>
+      <div class="label">Midpoint</div>
+      <div class="value" id="midpoint">-</div>
+      <div class="label">Distance</div>
+      <div class="value" id="distance">-</div>
+      <div class="label">Scale</div>
+      <div class="value" id="scale">-</div>
+      <div class="label">Last event</div>
+      <div class="value" id="last-event">idle</div>
+    </div>
+    <p class="hint">Open this locally in your browser, then run the simulated touch scripts or use a real touchscreen.</p>
+  </section>
+
+  <canvas id="stage"></canvas>
+
+  <section class="legend" aria-hidden="true">
+    <div class="legend-item"><span class="swatch" style="background: var(--accent-a)"></span>Pointer 1</div>
+    <div class="legend-item"><span class="swatch" style="background: var(--accent-b)"></span>Pointer 2</div>
+    <div class="legend-item"><span class="swatch" style="background: var(--accent-c)"></span>Midpoint</div>
+    <div class="legend-item"><span class="swatch" style="background: var(--accent-d)"></span>Trail</div>
+  </section>
+
+  <script>
+    const canvas = document.getElementById("stage");
+    const ctx = canvas.getContext("2d");
+    const activeCountNode = document.getElementById("active-count");
+    const pointerTypeNode = document.getElementById("pointer-type");
+    const midpointNode = document.getElementById("midpoint");
+    const distanceNode = document.getElementById("distance");
+    const scaleNode = document.getElementById("scale");
+    const lastEventNode = document.getElementById("last-event");
+
+    const colors = ["#58a6ff", "#f78166", "#3fb950", "#d2a8ff", "#ffa657", "#a5d6ff"];
+    const pointers = new Map();
+    let gestureStartDistance = null;
+
+    function resizeCanvas() {
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = Math.round(window.innerWidth * ratio);
+      canvas.height = Math.round(window.innerHeight * ratio);
+      canvas.style.width = `${window.innerWidth}px`;
+      canvas.style.height = `${window.innerHeight}px`;
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      draw();
+    }
+
+    function updateHud(lastEvent) {
+      const values = [...pointers.values()];
+      activeCountNode.textContent = String(values.length);
+      pointerTypeNode.textContent = values[0]?.pointerType || "none";
+      lastEventNode.textContent = lastEvent;
+
+      if (values.length >= 2) {
+        const [a, b] = values;
+        const midpointX = (a.x + b.x) / 2;
+        const midpointY = (a.y + b.y) / 2;
+        const distance = Math.hypot(a.x - b.x, a.y - b.y);
+
+        if (gestureStartDistance == null) {
+          gestureStartDistance = distance;
+        }
+
+        midpointNode.textContent = `${midpointX.toFixed(0)}, ${midpointY.toFixed(0)}`;
+        distanceNode.textContent = distance.toFixed(1);
+        scaleNode.textContent = (distance / gestureStartDistance).toFixed(3);
+      } else {
+        if (values.length < 2) {
+          gestureStartDistance = null;
+        }
+
+        midpointNode.textContent = "-";
+        distanceNode.textContent = "-";
+        scaleNode.textContent = "-";
+      }
+    }
+
+    function colorFor(id) {
+      return colors[id % colors.length];
+    }
+
+    function rememberPoint(event) {
+      const existing = pointers.get(event.pointerId);
+      const trail = existing?.trail ?? [];
+      trail.push({ x: event.clientX, y: event.clientY });
+      if (trail.length > 48) {
+        trail.shift();
+      }
+
+      pointers.set(event.pointerId, {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        pointerType: event.pointerType,
+        isPrimary: event.isPrimary,
+        trail,
+      });
+    }
+
+    function dropPoint(pointerId) {
+      pointers.delete(pointerId);
+      if (pointers.size < 2) {
+        gestureStartDistance = null;
+      }
+    }
+
+    function drawTrail(pointer) {
+      if (pointer.trail.length < 2) {
+        return;
+      }
+
+      ctx.beginPath();
+      ctx.moveTo(pointer.trail[0].x, pointer.trail[0].y);
+      for (const point of pointer.trail.slice(1)) {
+        ctx.lineTo(point.x, point.y);
+      }
+      ctx.strokeStyle = `${colorFor(pointer.id)}88`;
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.stroke();
+    }
+
+    function drawPointer(pointer) {
+      const color = colorFor(pointer.id);
+
+      ctx.beginPath();
+      ctx.arc(pointer.x, pointer.y, 22, 0, Math.PI * 2);
+      ctx.fillStyle = `${color}33`;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(pointer.x, pointer.y, 12, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+
+      ctx.fillStyle = "#0d1117";
+      ctx.font = "12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(String(pointer.id), pointer.x, pointer.y + 0.5);
+    }
+
+    function drawMidpoint() {
+      const values = [...pointers.values()];
+      if (values.length < 2) {
+        return;
+      }
+
+      const [a, b] = values;
+      const midpointX = (a.x + b.x) / 2;
+      const midpointY = (a.y + b.y) / 2;
+
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.strokeStyle = "rgba(139, 148, 158, 0.45)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(midpointX, midpointY, 8, 0, Math.PI * 2);
+      ctx.fillStyle = "#3fb950";
+      ctx.fill();
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+      for (const pointer of pointers.values()) {
+        drawTrail(pointer);
+      }
+
+      drawMidpoint();
+
+      for (const pointer of pointers.values()) {
+        drawPointer(pointer);
+      }
+    }
+
+    function handlePointerStart(event) {
+      event.preventDefault();
+      canvas.setPointerCapture(event.pointerId);
+      rememberPoint(event);
+      updateHud(`${event.type}:${event.pointerId}`);
+      draw();
+    }
+
+    function handlePointerMove(event) {
+      if (!pointers.has(event.pointerId)) {
+        return;
+      }
+
+      event.preventDefault();
+      rememberPoint(event);
+      updateHud(`${event.type}:${event.pointerId}`);
+      draw();
+    }
+
+    function handlePointerEnd(event) {
+      event.preventDefault();
+      dropPoint(event.pointerId);
+      updateHud(`${event.type}:${event.pointerId}`);
+      draw();
+    }
+
+    canvas.addEventListener("pointerdown", handlePointerStart, { passive: false });
+    canvas.addEventListener("pointermove", handlePointerMove, { passive: false });
+    canvas.addEventListener("pointerup", handlePointerEnd, { passive: false });
+    canvas.addEventListener("pointercancel", handlePointerEnd, { passive: false });
+    canvas.addEventListener("pointerout", handlePointerEnd, { passive: false });
+    canvas.addEventListener("pointerleave", handlePointerEnd, { passive: false });
+
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+    updateHud("idle");
+  </script>
+</body>
+</html>
