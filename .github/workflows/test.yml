@@ -1,0 +1,41 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install ".[test]"
+      - run: pytest -v -m "not uinput"
+
+  uinput:
+    # a runner host rather than a container, since the devices need the host kernel and udev
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install libinput and load uinput
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libinput-tools
+          sudo udevadm control --reload
+          sudo modprobe uinput || {
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe uinput
+          }
+      - run: python3 -m venv .venv && .venv/bin/pip install ".[test]"
+      - run: libinput --version
+      - run: sudo env SIMTOUCH_UINPUT_TESTS=1 .venv/bin/python -m pytest -v -m uinput
