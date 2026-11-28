@@ -8,6 +8,7 @@ checked before it can send anything.
 from __future__ import annotations
 
 import getpass
+import os
 import re
 import shlex
 from importlib import resources
@@ -18,6 +19,7 @@ from . import udev
 SEAT = "seat-simtouch"
 GROUP = "simtouch"
 RULES_FILE = "72-simtouch.rules"
+UINPUT = "/dev/uinput"
 
 # highest priority first, as udev reads them
 RULE_DIRS = ("/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d")
@@ -101,12 +103,31 @@ def rules_path() -> str:
 def setup_instructions() -> str:
     """the one-time setup, as commands for the user to run."""
     user = shlex.quote(getpass.getuser())
-    return f"""\
-# one-time setup for isolated devices. run these yourself:
-sudo groupadd --force --system {GROUP}
-sudo usermod -aG {GROUP} {user}
-sudo install -Dm644 {shlex.quote(rules_path())} /etc/udev/rules.d/{RULES_FILE}
-sudo udevadm control --reload
-# then log in again to pick up the {GROUP} group, or start a shell that has it: sg {GROUP}
-# the group lets a test compositor open the devices. creating them still takes write access to /dev/uinput
-"""
+    writable = os.access(UINPUT, os.W_OK)
+
+    lines = [
+        "# one-time setup for isolated devices. run these yourself:",
+        f"sudo groupadd --force --system {GROUP}",
+        f"sudo usermod -aG {GROUP} {user}",
+        f"sudo install -Dm644 {shlex.quote(rules_path())} /etc/udev/rules.d/{RULES_FILE}",
+    ]
+    if not writable:
+        # before the reload below, which picks this rule up too
+        rule = f'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="{GROUP}", MODE="0660", OPTIONS+="static_node=uinput"'
+        lines += [
+            f"# creating devices needs write access to {UINPUT}, which you do not have. this rule gives it to the",
+            f"# {GROUP} group, so anyone in that group can then type and click as you. to use your distro's input",
+            f'# group instead, write GROUP="input" in the rule and run: sudo usermod -aG input {user}',
+            f"echo {shlex.quote(rule)} | sudo tee /etc/udev/rules.d/72-simtouch-uinput.rules",
+        ]
+    lines.append("sudo udevadm control --reload")
+    if not writable:
+        # apply the rule to the node that is already there
+        lines += ["sudo modprobe uinput", "sudo udevadm trigger --settle /sys/class/misc/uinput"]
+    lines += [
+        f"# then log in again to pick up the {GROUP} group, or start a shell that has it: sg {GROUP}",
+        "# the group lets a test compositor open the isolated devices",
+    ]
+    if writable:
+        lines.append(f"# {UINPUT} is already writable by you, which is what creating devices needs")
+    return "\n".join(lines) + "\n"

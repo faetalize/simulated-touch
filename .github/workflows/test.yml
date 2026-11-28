@@ -41,17 +41,18 @@ jobs:
       - name: devices, with the isolation rule absent
         run: sudo env SIMTOUCH_UINPUT_TESTS=1 .venv/bin/python -m pytest -v -m "uinput and not isolation"
       - name: one-time setup, as simtouch prints it
-        run: .venv/bin/simtouch isolation | tee /dev/stderr | bash -e
+        run: |
+          .venv/bin/simtouch isolation | tee setup.sh
+          # the runner cannot write /dev/uinput yet, so the setup has to grant that too
+          grep -q 72-simtouch-uinput.rules setup.sh
+          bash -e setup.sh
       - name: isolated devices, with the rule installed
         run: sudo env SIMTOUCH_UINPUT_TESTS=1 .venv/bin/python -m pytest -v -m isolation
       # a new sudo to the same user picks up the simtouch group. no root from here on
       - name: isolated devices without root
         run: |
-          echo 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="simtouch", MODE="0660"' |
-            sudo tee /etc/udev/rules.d/72-simtouch-uinput.rules
-          sudo udevadm control --reload
-          sudo udevadm trigger --settle /sys/class/misc/uinput
           sudo -u "$USER" id
+          sudo -u "$USER" .venv/bin/simtouch isolation | grep 'already writable'
           sudo -u "$USER" .venv/bin/simtouch palm-rest --isolated --delay 0
           sudo -u "$USER" .venv/bin/python -c '
           from simtouch import TouchScreen

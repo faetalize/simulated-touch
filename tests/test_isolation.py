@@ -190,28 +190,56 @@ def test_command_line_refuses_without_the_rule(uinput, capsys, command):
     assert uinput.created == []
 
 
-def test_isolation_command_prints_the_setup_without_running_it(monkeypatch, capsys):
+def setup_output(monkeypatch, capsys, writable):
     def unexpected(*args, **kwargs):
         raise AssertionError("the command only prints")
+
+    def access(file, mode):
+        assert (file, mode) == ("/dev/uinput", os.W_OK)
+        return writable
 
     monkeypatch.setattr(subprocess, "run", unexpected)
     monkeypatch.setattr(subprocess, "Popen", unexpected)
     monkeypatch.setattr(os, "system", unexpected)
+    monkeypatch.setattr(os, "access", access)
     monkeypatch.setattr(isolation.getpass, "getuser", lambda: "someone")
 
     assert cli.main(["isolation"]) == 0
     output = capsys.readouterr().out
-    commands = [line for line in output.splitlines() if not line.startswith("#")]
+    return output, [line for line in output.splitlines() if not line.startswith("#")]
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_isolation_command_prints_the_setup_without_running_it(monkeypatch, capsys, writable):
+    output, commands = setup_output(monkeypatch, capsys, writable)
     rule = isolation.rules_path()
-    assert commands == [
+    assert commands[:3] == [
         "sudo groupadd --force --system simtouch",
         "sudo usermod -aG simtouch someone",
         f"sudo install -Dm644 {rule} /etc/udev/rules.d/72-simtouch.rules",
-        # after the group exists, since udev resolves group names as it loads rules
-        "sudo udevadm control --reload",
     ]
     assert "sg simtouch" in output and "log in again" in output
     assert Path(rule).read_text() == RULE_FILE.read_text()
+
+
+def test_isolation_command_says_when_uinput_is_writable(monkeypatch, capsys):
+    output, commands = setup_output(monkeypatch, capsys, writable=True)
+    assert commands[3:] == ["sudo udevadm control --reload"]
+    assert "/dev/uinput is already writable by you" in output
+
+
+def test_isolation_command_shows_how_to_grant_uinput(monkeypatch, capsys):
+    output, commands = setup_output(monkeypatch, capsys, writable=False)
+    assert commands[3:] == [
+        """echo 'KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="simtouch", MODE="0660", OPTIONS+="static_node=uinput"' """
+        "| sudo tee /etc/udev/rules.d/72-simtouch-uinput.rules",
+        # after the group exists, since udev resolves group names as it loads rules
+        "sudo udevadm control --reload",
+        "sudo modprobe uinput",
+        "sudo udevadm trigger --settle /sys/class/misc/uinput",
+    ]
+    assert 'GROUP="input"' in output and "sudo usermod -aG input someone" in output
+    assert "already writable" not in output
 
 
 @pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
