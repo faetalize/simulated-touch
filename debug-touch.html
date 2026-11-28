@@ -16,6 +16,7 @@
       --accent-b: #f78166;
       --accent-c: #3fb950;
       --accent-d: #d2a8ff;
+      --eraser: #ff7eb6;
     }
 
     * {
@@ -114,6 +115,22 @@
       height: 12px;
       border-radius: 999px;
     }
+
+    .swatch.hover {
+      border: 2px dashed var(--text);
+    }
+
+    .swatch.eraser {
+      border: 2px solid var(--eraser);
+      border-radius: 2px;
+    }
+
+    .pointer-list {
+      margin: 0 0 10px;
+      padding: 0;
+      list-style: none;
+      font-variant-numeric: tabular-nums;
+    }
   </style>
 </head>
 <body>
@@ -124,6 +141,10 @@
       <div class="value" id="active-count">0</div>
       <div class="label">Primary pointer type</div>
       <div class="value" id="pointer-type">none</div>
+      <div class="label">Primary pressure</div>
+      <div class="value" id="pressure">-</div>
+      <div class="label">Pen</div>
+      <div class="value" id="pen-state">out of range</div>
       <div class="label">Midpoint</div>
       <div class="value" id="midpoint">-</div>
       <div class="label">Distance</div>
@@ -133,7 +154,8 @@
       <div class="label">Last event</div>
       <div class="value" id="last-event">idle</div>
     </div>
-    <p class="hint">Open this locally in your browser, then run the simulated touch scripts or use a real touchscreen.</p>
+    <ul class="pointer-list" id="pointer-list"></ul>
+    <p class="hint">Open this locally in your browser, then run simtouch or use a real touchscreen or pen.</p>
   </section>
 
   <canvas id="stage"></canvas>
@@ -143,6 +165,8 @@
     <div class="legend-item"><span class="swatch" style="background: var(--accent-b)"></span>Pointer 2</div>
     <div class="legend-item"><span class="swatch" style="background: var(--accent-c)"></span>Midpoint</div>
     <div class="legend-item"><span class="swatch" style="background: var(--accent-d)"></span>Trail</div>
+    <div class="legend-item"><span class="swatch hover"></span>Pen hover</div>
+    <div class="legend-item"><span class="swatch eraser"></span>Eraser</div>
   </section>
 
   <script>
@@ -154,8 +178,15 @@
     const distanceNode = document.getElementById("distance");
     const scaleNode = document.getElementById("scale");
     const lastEventNode = document.getElementById("last-event");
+    const pressureNode = document.getElementById("pressure");
+    const penStateNode = document.getElementById("pen-state");
+    const pointerListNode = document.getElementById("pointer-list");
 
     const colors = ["#58a6ff", "#f78166", "#3fb950", "#d2a8ff", "#ffa657", "#a5d6ff"];
+    const eraserColor = "#ff7eb6";
+    // bits in event.buttons: the pen tip touching, and its eraser end
+    const TIP_BUTTON = 1;
+    const ERASER_BUTTON = 32;
     const pointers = new Map();
     let gestureStartDistance = null;
 
@@ -169,11 +200,37 @@
       draw();
     }
 
+    // pointers that are touching or pressed, which leaves out a hovering pen
+    function contacts() {
+      return [...pointers.values()].filter((pointer) => !pointer.hovering);
+    }
+
+    function describe(pointer) {
+      const name = pointer.eraser ? `${pointer.pointerType} eraser` : pointer.pointerType;
+      return pointer.hovering ? `${name} hover` : `${name} ${pointer.pressure.toFixed(2)}`;
+    }
+
     function updateHud(lastEvent) {
-      const values = [...pointers.values()];
+      const values = contacts();
+      const primary = values[0] ?? pointers.values().next().value;
       activeCountNode.textContent = String(values.length);
-      pointerTypeNode.textContent = values[0]?.pointerType || "none";
+      pointerTypeNode.textContent = primary?.pointerType || "none";
+      pressureNode.textContent = primary ? primary.pressure.toFixed(3) : "-";
       lastEventNode.textContent = lastEvent;
+
+      const pen = [...pointers.values()].find((pointer) => pointer.pointerType === "pen");
+      if (!pen) {
+        penStateNode.textContent = "out of range";
+      } else {
+        const state = pen.hovering ? "hovering" : "in contact";
+        penStateNode.textContent = pen.eraser ? `eraser ${state}` : state;
+      }
+
+      pointerListNode.replaceChildren(...[...pointers.values()].map((pointer) => {
+        const item = document.createElement("li");
+        item.textContent = `#${pointer.id} ${describe(pointer)}`;
+        return item;
+      }));
 
       if (values.length >= 2) {
         const [a, b] = values;
@@ -203,9 +260,18 @@
       return colors[id % colors.length];
     }
 
+    // a pen with neither end touching, even if a barrel button is held
+    function isHovering(event) {
+      return event.pointerType === "pen" && (event.buttons & (TIP_BUTTON | ERASER_BUTTON)) === 0;
+    }
+
     function rememberPoint(event) {
       const existing = pointers.get(event.pointerId);
-      const trail = existing?.trail ?? [];
+      const hovering = isHovering(event);
+      const eraser = (event.buttons & ERASER_BUTTON) !== 0;
+      // hovering, drawing and erasing each get a trail of their own
+      const continues = existing && existing.hovering === hovering && existing.eraser === eraser;
+      const trail = continues ? existing.trail : [];
       trail.push({ x: event.clientX, y: event.clientY });
       if (trail.length > 48) {
         trail.shift();
@@ -216,14 +282,17 @@
         x: event.clientX,
         y: event.clientY,
         pointerType: event.pointerType,
+        pressure: event.pressure,
         isPrimary: event.isPrimary,
+        hovering,
+        eraser,
         trail,
       });
     }
 
     function dropPoint(pointerId) {
       pointers.delete(pointerId);
-      if (pointers.size < 2) {
+      if (contacts().length < 2) {
         gestureStartDistance = null;
       }
     }
@@ -238,18 +307,72 @@
       for (const point of pointer.trail.slice(1)) {
         ctx.lineTo(point.x, point.y);
       }
-      ctx.strokeStyle = `${colorFor(pointer.id)}88`;
-      ctx.lineWidth = 3;
+      ctx.strokeStyle = pointer.eraser ? `${eraserColor}55` : `${colorFor(pointer.id)}88`;
+      ctx.lineWidth = pointer.eraser ? 18 : 3;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
+      ctx.setLineDash(pointer.hovering ? [4, 8] : []);
       ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    function drawLabel(pointer, offset) {
+      ctx.fillStyle = pointer.eraser ? eraserColor : "#e6edf3";
+      ctx.font = "12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(describe(pointer), pointer.x, pointer.y - offset);
+    }
+
+    // a ring that only outlines where the pen would land
+    function drawHover(pointer) {
+      ctx.beginPath();
+      if (pointer.eraser) {
+        ctx.rect(pointer.x - 14, pointer.y - 14, 28, 28);
+      } else {
+        ctx.arc(pointer.x, pointer.y, 14, 0, Math.PI * 2);
+      }
+      ctx.strokeStyle = pointer.eraser ? eraserColor : colorFor(pointer.id);
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.beginPath();
+      ctx.arc(pointer.x, pointer.y, 2, 0, Math.PI * 2);
+      ctx.fillStyle = pointer.eraser ? eraserColor : colorFor(pointer.id);
+      ctx.fill();
+      drawLabel(pointer, 20);
+    }
+
+    // a square block, larger as it is pressed harder
+    function drawEraser(pointer) {
+      const half = 12 + pointer.pressure * 16;
+      ctx.fillStyle = `${eraserColor}33`;
+      ctx.fillRect(pointer.x - half, pointer.y - half, half * 2, half * 2);
+      ctx.strokeStyle = eraserColor;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(pointer.x - half, pointer.y - half, half * 2, half * 2);
+      drawLabel(pointer, half + 6);
     }
 
     function drawPointer(pointer) {
+      if (pointer.hovering) {
+        drawHover(pointer);
+        return;
+      }
+
+      if (pointer.eraser) {
+        drawEraser(pointer);
+        return;
+      }
+
       const color = colorFor(pointer.id);
+      // a pen's halo follows its pressure
+      const halo = pointer.pointerType === "pen" ? 14 + pointer.pressure * 24 : 22;
 
       ctx.beginPath();
-      ctx.arc(pointer.x, pointer.y, 22, 0, Math.PI * 2);
+      ctx.arc(pointer.x, pointer.y, halo, 0, Math.PI * 2);
       ctx.fillStyle = `${color}33`;
       ctx.fill();
 
@@ -263,10 +386,11 @@
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(String(pointer.id), pointer.x, pointer.y + 0.5);
+      drawLabel(pointer, halo + 6);
     }
 
     function drawMidpoint() {
-      const values = [...pointers.values()];
+      const values = contacts();
       if (values.length < 2) {
         return;
       }
@@ -311,12 +435,29 @@
     }
 
     function handlePointerMove(event) {
-      if (!pointers.has(event.pointerId)) {
+      // a hovering pen appears without a pointerdown
+      if (!isHovering(event) && !pointers.has(event.pointerId)) {
         return;
       }
 
       event.preventDefault();
       rememberPoint(event);
+      updateHud(`${event.type}:${event.pointerId}`);
+      draw();
+    }
+
+    // a lifted pen is still there, hovering, until it leaves
+    function handlePointerUp(event) {
+      if (event.pointerType !== "pen") {
+        handlePointerEnd(event);
+        return;
+      }
+
+      event.preventDefault();
+      rememberPoint(event);
+      if (contacts().length < 2) {
+        gestureStartDistance = null;
+      }
       updateHud(`${event.type}:${event.pointerId}`);
       draw();
     }
@@ -330,7 +471,7 @@
 
     canvas.addEventListener("pointerdown", handlePointerStart, { passive: false });
     canvas.addEventListener("pointermove", handlePointerMove, { passive: false });
-    canvas.addEventListener("pointerup", handlePointerEnd, { passive: false });
+    canvas.addEventListener("pointerup", handlePointerUp, { passive: false });
     canvas.addEventListener("pointercancel", handlePointerEnd, { passive: false });
     canvas.addEventListener("pointerout", handlePointerEnd, { passive: false });
     canvas.addEventListener("pointerleave", handlePointerEnd, { passive: false });
