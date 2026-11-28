@@ -77,6 +77,9 @@ with screen.frame():
 
 - **Unpaired (default):** touches keep arriving while the pen is in range, so your app's own palm rejection can be tested. To achieve this, the pen adds a silent "stand-in" touchscreen for libinput to pair with.
 - **Paired:** with `Pen(paired_with=screen)` or `palm-rest --paired`, libinput itself rejects that screen's touches while the pen is in range, like pen hardware it knows is one unit.
+- **Retrying taps when paired:** libinput drops the position of touches it rejects, so a later touch at the same spot can be reported at an old position. Move each retry slightly.
+
+Pens need libinput's udev rules, from the `libinput` package (`libinput-bin` on Debian and Ubuntu). Without them, creating a pen fails.
 
 ## Control pad
 
