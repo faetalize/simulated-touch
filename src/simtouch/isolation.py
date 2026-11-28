@@ -10,9 +10,10 @@ from __future__ import annotations
 import getpass
 import re
 import shlex
-import time
 from importlib import resources
 from pathlib import Path
+
+from . import udev
 
 SEAT = "seat-simtouch"
 GROUP = "simtouch"
@@ -20,8 +21,6 @@ RULES_FILE = "72-simtouch.rules"
 
 # highest priority first, as udev reads them
 RULE_DIRS = ("/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d")
-# the records libudev reads. reading them directly needs no udevadm on the PATH
-UDEV_DATA = "/run/udev/data"
 
 _NAME_MATCH = 'ATTRS{name}=="simtouch * (isolated)"'
 _SEAT_ASSIGNMENT = re.compile(rf'ENV\{{ID_SEAT\}}\s*:?=\s*"{SEAT}"')
@@ -58,15 +57,6 @@ def require_rule() -> None:
         )
 
 
-def _properties(key: str) -> dict[str, str]:
-    """what udev has recorded about a device, or nothing if it has not finished."""
-    try:
-        lines = Path(UDEV_DATA, key).read_text(errors="replace").splitlines()
-    except OSError:
-        return {}
-    return dict(line[2:].split("=", 1) for line in lines if line.startswith("E:") and "=" in line)
-
-
 def _seats(device: Path) -> dict[str, str | None]:
     """the seat of an input device and of its event node, None while udev is still working.
 
@@ -74,33 +64,27 @@ def _seats(device: Path) -> dict[str, str | None]:
     number, which a new device can inherit from a removed one before udev has
     caught up, so the device's own record, under its unique name, has to agree.
     """
-    keys = {device.name: f"+input:{device.name}"}
+    records = {device.name: udev.properties(f"+input:{device.name}")}
     for node in device.glob("event*"):
-        try:
-            keys[node.name] = "c" + (node / "dev").read_text().strip()
-        except OSError:
-            keys[node.name] = ""
+        records[node.name] = udev.node_properties(node)
 
-    seats: dict[str, str | None] = {}
-    for name, key in keys.items():
-        properties = _properties(key) if key else {}
-        # ID_INPUT shows that udev's input rules have run. no ID_SEAT means seat0
-        seats[name] = properties.get("ID_SEAT", "seat0") if "ID_INPUT" in properties else None
-    return seats
+    # no ID_SEAT means seat0
+    return {
+        name: record.get("ID_SEAT", "seat0") if udev.is_set_up(record) else None
+        for name, record in records.items()
+    }
+
+
+def _isolated(seats: dict[str, str | None]) -> bool:
+    # two entries: the device and its event node
+    return len(seats) > 1 and all(seat == SEAT for seat in seats.values())
 
 
 def verify(device: Path, timeout: float = 5.0) -> None:
     """wait until udev has put the device at this sysfs directory on the isolated seat, or raise."""
-    deadline = time.monotonic() + timeout
-    while True:
-        seats = _seats(device)
-        # two entries: the device and its event node
-        if len(seats) > 1 and all(seat == SEAT for seat in seats.values()):
-            return
-        # udev works in the background, and old records can linger, so only the deadline settles it
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.02)
+    seats = udev.poll(lambda: _seats(device), _isolated, timeout)
+    if _isolated(seats):
+        return
 
     found = ", ".join(f"{name} on {seat or 'an unknown seat'}" for name, seat in seats.items())
     raise IsolationError(

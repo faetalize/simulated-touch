@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from evdev import AbsInfo, ecodes as e
 
+from . import pairing
 from .device import RESOLUTION, X_MAX, Y_MAX, Device, Opener, make_spec, to_units
 from .touch import TouchScreen, touch_capabilities
 
@@ -54,7 +55,8 @@ class Pen(Device):
 
     libinput can reject touches while a pen is in range. paired_with=screen makes
     it do that to that screen, as on pen hardware, and gives the pen the screen's
-    identity. without it, touches keep arriving.
+    identity. without it, touches keep arriving. a real pen is only returned once
+    udev shows that libinput will group it that way.
     """
 
     def __init__(
@@ -97,6 +99,19 @@ class Pen(Device):
             if self.stand_in is not None:
                 self.stand_in.close()
             raise
+        try:
+            self._check_pairing(paired_with)
+        except BaseException:
+            self.close()
+            raise
+
+    def _check_pairing(self, paired_with: TouchScreen | None) -> None:
+        partner = self.stand_in if paired_with is None else paired_with
+        directories = self._sysfs(), partner._sysfs()
+        # nothing to look up for a device that only records
+        if all(directories):
+            name = "its stand-in" if paired_with is None else "the screen"
+            pairing.verify(*directories, self.spec.phys, name)
 
     @property
     def in_range(self) -> bool:

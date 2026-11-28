@@ -14,6 +14,7 @@ from evdev import UInputError
 
 from . import isolation
 from .gestures import GESTURES
+from .pairing import PairingError
 from .pen import Pen
 from .timing import Timeline
 from .touch import TouchScreen
@@ -93,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"simtouch: cannot create the virtual device: {error}", file=sys.stderr)
         print("simtouch: /dev/uinput must be writable, see the permissions section of the README", file=sys.stderr)
         return 1
-    except isolation.IsolationError as error:
+    except (isolation.IsolationError, PairingError) as error:
         print(f"simtouch: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

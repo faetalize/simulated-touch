@@ -1,4 +1,3 @@
-import fcntl
 import fnmatch
 import os
 import re
@@ -6,25 +5,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import evdev
 import pytest
-from conftest import FakeClock
+from fake_udev import rule_dirs, udev, uinput  # noqa: F401
 
-from simtouch import IsolationError, Pen, Recorder, TouchScreen, cli, device, isolation
+from simtouch import IsolationError, Pen, Recorder, TouchScreen, cli, isolation
 
 REPOSITORY = Path(__file__).parent.parent
 RULE_FILE = REPOSITORY / "isolation" / "72-simtouch.rules"
 RULE = next(line for line in RULE_FILE.read_text().splitlines() if line.startswith("SUBSYSTEM"))
-
-
-@pytest.fixture
-def rule_dirs(monkeypatch, tmp_path):
-    """empty stand-ins for udev's rule directories, highest priority first."""
-    dirs = [tmp_path / name for name in ("etc", "run", "usr-lib", "lib")]
-    for directory in dirs:
-        directory.mkdir()
-    monkeypatch.setattr(isolation, "RULE_DIRS", tuple(str(d) for d in dirs))
-    return dirs
 
 
 @pytest.mark.parametrize("directory", range(4))
@@ -90,51 +78,6 @@ def test_shipped_rule_leaves_removals_alone_and_sorts_before_seat_late():
     assert f'GROUP="{isolation.GROUP}", MODE="0660"' in RULE
 
 
-class FakeUdev:
-    """sysfs and the udev database for one input device, with a clock that udev works against."""
-
-    def __init__(self, monkeypatch, tmp_path):
-        self.sysfs = tmp_path / "sys"
-        self.data = tmp_path / "data"
-        self.data.mkdir()
-        self.device = self.sysfs / "input42"
-        (self.device / "event9").mkdir(parents=True)
-        (self.device / "event9" / "dev").write_text("13:73\n")
-
-        self.clock = FakeClock()
-        self.later = []
-        sleep = self.clock.sleep
-
-        def advance(seconds):
-            sleep(seconds)
-            for item in [item for item in self.later if item[0] <= self.clock.time]:
-                self.later.remove(item)
-                item[1]()
-
-        monkeypatch.setattr(isolation.time, "monotonic", self.clock.now)
-        monkeypatch.setattr(isolation.time, "sleep", advance)
-        monkeypatch.setattr(isolation, "UDEV_DATA", str(self.data))
-        monkeypatch.setattr(device, "SYSFS_INPUT", str(self.sysfs))
-        monkeypatch.setattr(fcntl, "ioctl", lambda fd, request, buffer: b"input42".ljust(len(buffer), b"\0"))
-
-    def record(self, key, seat, finished=True):
-        lines = ["I:123", "G:seat"]
-        if finished:
-            lines.append("E:ID_INPUT=1")
-        if seat is not None:
-            lines.append(f"E:ID_SEAT={seat}")
-        (self.data / key).write_text("\n".join(lines) + "\n")
-
-    def records(self, seat, node_seat=...):
-        self.record("+input:input42", seat)
-        self.record("c13:73", seat if node_seat is ... else node_seat)
-
-
-@pytest.fixture
-def udev(monkeypatch, tmp_path):
-    return FakeUdev(monkeypatch, tmp_path)
-
-
 def test_verify_accepts_the_isolated_seat(udev):
     udev.records("seat-simtouch")
     isolation.verify(udev.device)
@@ -186,26 +129,6 @@ def test_verify_refuses_a_device_without_an_event_node(udev):
         isolation.verify(udev.device, timeout=1)
 
 
-@pytest.fixture
-def uinput(monkeypatch, udev, rule_dirs):
-    """the real opener, with a fake in place of evdev.UInput."""
-
-    class FakeUInput(Recorder):
-        fd = 7
-        created = []
-        # called with each new device, to play udev's part
-        on_create = staticmethod(lambda: udev.records("seat-simtouch"))
-
-        def __init__(self, capabilities, **kwargs):
-            super().__init__()
-            self.kwargs = kwargs
-            self.created.append(self)
-            self.on_create()
-
-    monkeypatch.setattr(evdev, "UInput", FakeUInput)
-    return FakeUInput
-
-
 def install_rule(rule_dirs):
     shutil.copy(RULE_FILE, rule_dirs[0])
 
@@ -220,7 +143,7 @@ def test_without_the_rule_no_isolated_device_is_created(uinput, make):
 def test_isolated_devices_on_their_seat_work(uinput, rule_dirs):
     install_rule(rule_dirs)
     with TouchScreen(identity="isolated") as screen, Pen(paired_with=screen) as pen:
-        assert screen.devnode == "/dev/input/event9"
+        assert screen.devnode == f"/dev/input/event{uinput.created[0].fd}"
         screen.finger().down(0, 0)
         pen.hover(0, 0)
     assert len(uinput.created) == 2
@@ -230,7 +153,7 @@ def test_isolated_devices_on_their_seat_work(uinput, rule_dirs):
 @pytest.mark.parametrize("make", [TouchScreen, Pen])
 def test_a_device_on_the_wrong_seat_is_closed_before_any_event(uinput, rule_dirs, udev, make):
     install_rule(rule_dirs)
-    uinput.on_create = staticmethod(lambda: udev.records(None))
+    uinput.on_create = staticmethod(lambda made: udev.publish(made, seat=None))
     with pytest.raises(IsolationError, match="seat0"):
         make(identity="isolated")
     assert len(uinput.created) == 1
@@ -241,7 +164,9 @@ def test_a_device_on_the_wrong_seat_is_closed_before_any_event(uinput, rule_dirs
 def test_a_pen_on_the_wrong_seat_takes_its_stand_in_down_too(uinput, rule_dirs, udev):
     install_rule(rule_dirs)
     # the stand-in lands on the right seat, the pen after it does not
-    uinput.on_create = staticmethod(lambda: udev.records("seat-simtouch" if len(uinput.created) == 1 else None))
+    uinput.on_create = staticmethod(
+        lambda made: udev.publish(made, seat="seat-simtouch" if len(uinput.created) == 1 else None)
+    )
     with pytest.raises(IsolationError):
         Pen(identity="isolated")
     assert [(created.closed, created.events) for created in uinput.created] == [(True, []), (True, [])]

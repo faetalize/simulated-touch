@@ -180,13 +180,16 @@ class Device:
     def name(self) -> str:
         return self.spec.name
 
+    def _sysfs(self) -> Path | None:
+        """the /sys directory, if this is a real device."""
+        fd = getattr(self.writer, "fd", -1)
+        return None if self._closed or fd < 0 else sysfs_directory(fd)
+
     @property
     def devnode(self) -> str | None:
         """the /dev/input/event* path, if this is a real device."""
-        fd = getattr(self.writer, "fd", -1)
-        if self._closed or fd < 0:
-            return None
-        node = next(sysfs_directory(fd).glob("event*"), None)
+        directory = self._sysfs()
+        node = None if directory is None else next(directory.glob("event*"), None)
         return None if node is None else f"/dev/input/{node.name}"
 
     def _check_open(self) -> None:

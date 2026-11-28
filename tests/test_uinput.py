@@ -14,7 +14,7 @@ import pytest
 from conftest import UINPUT_ENABLED
 from libinput_tools import DebugEvents, KernelInputEvents, pause, settle
 
-from simtouch import IsolationError, Pen, Timeline, TouchScreen, cli, isolation, path
+from simtouch import IsolationError, PairingError, Pen, Timeline, TouchScreen, cli, isolation, path
 from simtouch.gestures import GESTURES
 
 pytestmark = [
@@ -72,6 +72,52 @@ def test_paired_pen_shares_the_screens_group():
         settle()
         devices = list_devices()
         assert devices[pen.devnode]["Group"] == devices[screen.devnode]["Group"]
+
+
+def udev_group(device):
+    command = ["udevadm", "info", "--query=property", f"--name={device.devnode}"]
+    output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)["LIBINPUT_DEVICE_GROUP"]
+
+
+def test_pens_are_grouped_by_the_time_they_are_returned():
+    with TouchScreen() as screen, Pen() as unpaired, Pen(paired_with=screen) as paired:
+        # no settling first
+        assert udev_group(unpaired) == udev_group(unpaired.stand_in)
+        assert udev_group(unpaired) != udev_group(screen)
+        assert udev_group(paired) == udev_group(screen)
+
+
+@pytest.fixture
+def without_libinputs_group_rules():
+    """mask the libinput rule that groups devices, as on a system that lacks it."""
+    name = "80-libinput-device-groups.rules"
+    assert any(Path(directory, name).exists() for directory in ("/usr/lib/udev/rules.d", "/lib/udev/rules.d"))
+    mask = Path("/etc/udev/rules.d", name)
+    assert not mask.exists() and not mask.is_symlink()
+
+    def reload():
+        subprocess.run(["udevadm", "control", "--reload"], check=True)
+        settle()
+
+    mask.symlink_to("/dev/null")
+    try:
+        reload()
+        yield
+    finally:
+        mask.unlink()
+        reload()
+
+
+def test_pens_are_refused_without_libinputs_group_rules(without_libinputs_group_rules):
+    with TouchScreen() as screen:
+        for kwargs in ({}, {"paired_with": screen}):
+            with pytest.raises(PairingError, match="no LIBINPUT_DEVICE_GROUP"):
+                Pen(**kwargs)
+        settle()
+        # the screen stays, and nothing is left of either pen
+        names = re.findall(r'N: Name="(simtouch [^"]*)"', Path("/proc/bus/input/devices").read_text())
+        assert names == [screen.name]
 
 
 def test_tap():
