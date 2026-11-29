@@ -1,0 +1,8 @@
+# moves simtouch's isolated devices to their own seat, so a compositor on seat0 never takes them.
+# libinput only opens the devices of the seat it reads. the simtouch group may open the nodes,
+# for an unprivileged compositor on that seat.
+# must sort before 73-seat-late.rules, which turns ID_SEAT into the seat's tag.
+# ATTRS also matches the parent, which covers both the inputN device and its eventN node.
+ACTION=="remove", GOTO="simtouch_end"
+SUBSYSTEM=="input", ATTRS{name}=="simtouch * (isolated)", ENV{ID_SEAT}="seat-simtouch", GROUP="simtouch", MODE="0660"
+LABEL="simtouch_end"

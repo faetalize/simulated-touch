@@ -1,16 +1,15 @@
-#!/usr/bin/env python3
+"""a window that drives the virtual touchscreen with the mouse."""
+
+from __future__ import annotations
 
 import json
 import math
 import subprocess
-import sys
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import ttk
 
-from evdev import ecodes as e
-
-from gesture_device import X_MAX, Y_MAX, build_device, set_slot, sync, update_legacy_axes
+from .touch import Finger, TouchScreen
 
 
 MAX_FINGERS = 5
@@ -28,8 +27,9 @@ class OutputInfo:
 
 
 class ManualTouchApp:
-    def __init__(self) -> None:
-        self.helper = self._start_helper()
+    def __init__(self, screen: TouchScreen) -> None:
+        self.screen = screen
+        self.fingers: list[Finger] = []
         self.root = tk.Tk()
         self.root.title("Manual Touch")
         self.root.geometry("620x520")
@@ -47,8 +47,7 @@ class ManualTouchApp:
         self.gesture_finger_count = 0
         self.center_x = 0.0
         self.center_y = 0.0
-        self.active_points: list[tuple[int, int]] = []
-        self.active_tracking_ids: list[int] = []
+        self.active_points: list[tuple[float, float]] = []
         self.finger_buttons: dict[int, tk.Button] = {}
 
         self._build_ui()
@@ -56,24 +55,6 @@ class ManualTouchApp:
 
         self.root.bind("<Escape>", self.cancel_gesture)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-    def _start_helper(self) -> subprocess.Popen:
-        try:
-            return subprocess.Popen(
-                ["sudo", "--preserve-env=DBUS_SESSION_BUS_ADDRESS,DISPLAY,WAYLAND_DISPLAY,XDG_RUNTIME_DIR,XAUTHORITY", "python3", __file__, "--helper"],
-                stdin=subprocess.PIPE,
-                text=True,
-            )
-        except FileNotFoundError:
-            print("Could not start sudo helper process.", file=sys.stderr)
-            raise SystemExit(1)
-
-    def _send_helper(self, payload: dict) -> None:
-        if self.helper.stdin is None:
-            raise RuntimeError("Touch helper stdin is unavailable")
-
-        self.helper.stdin.write(json.dumps(payload) + "\n")
-        self.helper.stdin.flush()
 
     def _build_ui(self) -> None:
         self.root.columnconfigure(0, weight=1)
@@ -212,9 +193,8 @@ class ManualTouchApp:
 
         self.center_x, self.center_y = self._canvas_to_target(event.x, event.y)
         self.gesture_finger_count = self._finger_count()
-        self.active_tracking_ids = [1000 + index for index in range(self.gesture_finger_count)]
         self.active_points = self._finger_points(self.center_x, self.center_y, count=self.gesture_finger_count)
-        self._touches_down(self.active_points, self.active_tracking_ids)
+        self._touches_down(self.active_points)
         self.active = True
         self.status_text.set(f"Injecting {len(self.active_points)} touch point(s) into {self.target_output.name}.")
         self.redraw()
@@ -231,11 +211,10 @@ class ManualTouchApp:
         if not self.active:
             return
 
-        self._touches_up(len(self.active_tracking_ids))
+        self._touches_up()
         self.active = False
         self.gesture_finger_count = 0
         self.active_points = []
-        self.active_tracking_ids = []
         self.status_text.set("Gesture released.")
         self.redraw()
 
@@ -261,23 +240,15 @@ class ManualTouchApp:
         if not self.active:
             return
 
-        self._touches_up(len(self.active_tracking_ids))
+        self._touches_up()
         self.active = False
         self.gesture_finger_count = 0
         self.active_points = []
-        self.active_tracking_ids = []
         self.status_text.set("Gesture cancelled.")
         self.redraw()
 
     def on_close(self) -> None:
         self.cancel_gesture()
-        try:
-            self._send_helper({"type": "quit"})
-        except Exception:
-            pass
-        if self.helper.stdin is not None:
-            self.helper.stdin.close()
-        self.helper.wait(timeout=2)
         self.root.destroy()
 
     def _load_outputs(self) -> list[OutputInfo]:
@@ -393,7 +364,7 @@ class ManualTouchApp:
     def _finger_count(self) -> int:
         return max(1, min(MAX_FINGERS, int(self.finger_count.get() or 1)))
 
-    def _finger_points(self, center_x: float, center_y: float, *, count: int | None = None) -> list[tuple[int, int]]:
+    def _finger_points(self, center_x: float, center_y: float, *, count: int | None = None) -> list[tuple[float, float]]:
         output = self.target_output
         if output is None:
             return []
@@ -401,7 +372,7 @@ class ManualTouchApp:
         count = self._finger_count() if count is None else max(1, min(MAX_FINGERS, count))
         radius = self.spread.get() / 2.0
         angle_offset = math.radians(self.angle.get())
-        points: list[tuple[int, int]] = []
+        points: list[tuple[float, float]] = []
 
         if count == 1:
             raw_points = [(center_x, center_y)]
@@ -426,34 +397,39 @@ class ManualTouchApp:
         for x, y in raw_points:
             clamped_x = min(max(x, output.x), output.x + output.width)
             clamped_y = min(max(y, output.y), output.y + output.height)
-            points.append(self._output_to_abs(clamped_x, clamped_y))
+            points.append(self._output_to_device(clamped_x, clamped_y))
 
         return points
 
-    def _output_to_abs(self, x: float, y: float) -> tuple[int, int]:
+    def _output_to_device(self, x: float, y: float) -> tuple[float, float]:
         output = self.target_output
         if output is None:
-            return 0, 0
+            return 0.0, 0.0
 
         norm_x = (x - output.x) / max(1.0, output.width)
         norm_y = (y - output.y) / max(1.0, output.height)
-        return (
-            int(round(max(0.0, min(1.0, norm_x)) * X_MAX)),
-            int(round(max(0.0, min(1.0, norm_y)) * Y_MAX)),
-        )
+        return max(0.0, min(1.0, norm_x)), max(0.0, min(1.0, norm_y))
 
     def _update_active_touch(self) -> None:
         self.active_points = self._finger_points(self.center_x, self.center_y, count=self.gesture_finger_count)
         self._touches_move(self.active_points)
 
-    def _touches_down(self, points: list[tuple[int, int]], tracking_ids: list[int]) -> None:
-        self._send_helper({"type": "down", "points": points, "tracking_ids": tracking_ids})
+    def _touches_down(self, points: list[tuple[float, float]]) -> None:
+        self.fingers = [self.screen.finger() for _ in points]
+        with self.screen.frame():
+            for finger, point in zip(self.fingers, points):
+                finger.down(*point)
 
-    def _touches_move(self, points: list[tuple[int, int]]) -> None:
-        self._send_helper({"type": "move", "points": points})
+    def _touches_move(self, points: list[tuple[float, float]]) -> None:
+        with self.screen.frame():
+            for finger, point in zip(self.fingers, points):
+                finger.move(*point)
 
-    def _touches_up(self, count: int) -> None:
-        self._send_helper({"type": "up", "count": count})
+    def _touches_up(self) -> None:
+        with self.screen.frame():
+            for finger in self.fingers:
+                finger.up()
+        self.fingers = []
 
     def redraw(self, _event=None) -> None:
         self.canvas.delete("all")
@@ -496,7 +472,7 @@ class ManualTouchApp:
 
         rendered: list[tuple[float, float]] = []
         for point in preview_points:
-            x, y = self._abs_to_canvas(*point)
+            x, y = self._device_to_canvas(*point)
             rendered.append((x, y))
 
         if len(rendered) >= 2:
@@ -508,14 +484,12 @@ class ManualTouchApp:
             self.canvas.create_oval(x - 8, y - 8, x + 8, y + 8, fill="#0b0f13", outline="")
             self.canvas.create_text(x, y + 1, text=str(index), fill="#d8e1ea", font=("Sans", 9, "bold"))
 
-    def _abs_to_canvas(self, abs_x: int, abs_y: int) -> tuple[float, float]:
+    def _device_to_canvas(self, device_x: float, device_y: float) -> tuple[float, float]:
         output = self.target_output
         if output is None:
             return 0.0, 0.0
 
-        rel_x = abs_x / X_MAX
-        rel_y = abs_y / Y_MAX
-        rel_x, rel_y = self._undo_transform_from_target(rel_x, rel_y, output.transform)
+        rel_x, rel_y = self._undo_transform_from_target(device_x, device_y, output.transform)
 
         canvas_width = max(1, self.canvas.winfo_width())
         canvas_height = max(1, self.canvas.winfo_height())
@@ -523,71 +497,6 @@ class ManualTouchApp:
         return left + rel_x * preview_width, top + rel_y * preview_height
 
 
-def main() -> int:
-    if len(sys.argv) > 1 and sys.argv[1] == "--helper":
-        return run_helper()
-
-    app = ManualTouchApp()
-    return app.run()
-
-
-def run_helper() -> int:
-    try:
-        ui = build_device()
-    except PermissionError:
-        print("Need root privileges to create the virtual touchscreen.", file=sys.stderr)
-        return 1
-
-    try:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-
-            message = json.loads(line)
-            message_type = message.get("type")
-
-            if message_type == "down":
-                points = [tuple(point) for point in message["points"]]
-                tracking_ids = message["tracking_ids"]
-                for slot, ((x, y), tracking_id) in enumerate(zip(points, tracking_ids)):
-                    set_slot(ui, slot)
-                    ui.write(e.EV_ABS, e.ABS_MT_TRACKING_ID, tracking_id)
-                    ui.write(e.EV_ABS, e.ABS_MT_POSITION_X, x)
-                    ui.write(e.EV_ABS, e.ABS_MT_POSITION_Y, y)
-                    ui.write(e.EV_ABS, e.ABS_MT_TOUCH_MAJOR, 40)
-                    ui.write(e.EV_ABS, e.ABS_MT_WIDTH_MAJOR, 40)
-
-                if points:
-                    update_legacy_axes(ui, *points[0])
-                ui.write(e.EV_KEY, e.BTN_TOUCH, 1)
-                sync(ui)
-            elif message_type == "move":
-                points = [tuple(point) for point in message["points"]]
-                for slot, (x, y) in enumerate(points):
-                    set_slot(ui, slot)
-                    ui.write(e.EV_ABS, e.ABS_MT_POSITION_X, x)
-                    ui.write(e.EV_ABS, e.ABS_MT_POSITION_Y, y)
-                    ui.write(e.EV_ABS, e.ABS_MT_TOUCH_MAJOR, 40)
-                    ui.write(e.EV_ABS, e.ABS_MT_WIDTH_MAJOR, 40)
-
-                if points:
-                    update_legacy_axes(ui, *points[0])
-                sync(ui)
-            elif message_type == "up":
-                for slot in range(int(message["count"])):
-                    set_slot(ui, slot)
-                    ui.write(e.EV_ABS, e.ABS_MT_TRACKING_ID, -1)
-
-                ui.write(e.EV_KEY, e.BTN_TOUCH, 0)
-                sync(ui)
-            elif message_type == "quit":
-                break
-    finally:
-        ui.close()
-
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+def run_pad(identity: str) -> int:
+    with TouchScreen(slots=MAX_FINGERS, identity=identity) as screen:
+        return ManualTouchApp(screen).run()

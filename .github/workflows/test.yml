@@ -1,0 +1,98 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install ".[test]"
+      - run: pytest -v -m "not uinput"
+
+  uinput:
+    # a runner host rather than a container, since the devices need the host kernel and udev
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install libinput and load uinput
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libinput-tools
+          sudo udevadm control --reload
+          sudo modprobe uinput || {
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe uinput
+          }
+      - run: python3 -m venv .venv && .venv/bin/pip install ".[test]"
+      - run: libinput --version
+      - name: devices, with the isolation rule absent
+        run: sudo env SIMTOUCH_UINPUT_TESTS=1 .venv/bin/python -m pytest -v -m "uinput and not isolation"
+      - name: one-time setup, as simtouch prints it
+        run: |
+          .venv/bin/simtouch isolation | tee setup.sh
+          # the runner cannot write /dev/uinput yet, so the setup has to grant that too
+          grep -q 72-simtouch-uinput.rules setup.sh
+          bash -e setup.sh
+      - name: isolated devices, with the rule installed
+        run: sudo env SIMTOUCH_UINPUT_TESTS=1 .venv/bin/python -m pytest -v -m isolation
+      # a new sudo to the same user picks up the simtouch group. no root from here on
+      - name: isolated devices without root
+        run: |
+          sudo -u "$USER" id
+          sudo -u "$USER" .venv/bin/simtouch isolation | grep 'already writable'
+          sudo -u "$USER" .venv/bin/simtouch palm-rest --isolated --delay 0
+          sudo -u "$USER" .venv/bin/python -c '
+          from simtouch import TouchScreen
+          with TouchScreen(identity="isolated") as screen:
+              open(screen.devnode, "rb").close()
+              print("opened", screen.devnode)
+          '
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+      - name: default.nix
+        run: |
+          nix-build -A simtouch -o result-simtouch
+          nix-build -A seatshim -o result-seatshim
+          ./result-simtouch/bin/simtouch isolation
+          nm -D --defined-only result-seatshim/lib/simtouch-seatshim.so | grep -w libseat_seat_name
+      - name: flake.nix
+        run: nix build --no-link .#simtouch .#seatshim
+      # the way another project uses it: fetched at one commit, with the package in its own python
+      - name: imported from a fetched commit
+        env:
+          TARBALL: https://github.com/${{ github.repository }}/archive/${{ github.event.pull_request.head.sha || github.sha }}.tar.gz
+        run: |
+          nix-build -o result-python -E '
+            let
+              pkgs = import <nixpkgs> { };
+              source = import (fetchTarball "'"$TARBALL"'") { inherit pkgs; };
+            in
+            pkgs.symlinkJoin {
+              name = "consumer";
+              paths = [ source.seatshim (pkgs.python3.withPackages (_: [ source.simtouch ])) ];
+            }'
+          test -f result-python/lib/simtouch-seatshim.so
+          result-python/bin/python3 -c '
+          from pathlib import Path
+          from simtouch import isolation
+          assert "ID_SEAT" in Path(isolation.rules_path()).read_text()
+          '
