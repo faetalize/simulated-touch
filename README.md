@@ -1,4 +1,4 @@
-# simtouch
+# Simulated Touch
 
 A virtual touchscreen and pen for Linux, to drive gestures, pen strokes and palm rejection from a script or the command line.
 
